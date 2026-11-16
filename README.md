@@ -14,6 +14,12 @@ The generated workbook matches the exact formatting of the Haier Uptime Report:
 
 Run with default auto-discovery (scans `Docs/` for input files):
 
+```
+On Windows, You can double click on the main.py file or the run.bat file to execute this program
+```
+
+Or using python's builtin module caller
+
 ```bash
 python -m record_reader
 ```

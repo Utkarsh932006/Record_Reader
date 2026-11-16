@@ -10,7 +10,12 @@ import argparse
 import sys
 from pathlib import Path
 
-from record_reader.processor import find_matching_file, process_report
+from record_reader.processor import (
+    find_firewall_file,
+    find_inventory_file,
+    find_noc_file,
+    process_report,
+)
 
 DOCS_DIR = Path(__file__).resolve().parent.parent.parent / "Docs"
 
@@ -54,14 +59,14 @@ def main(argv: list[str] | None = None) -> int:
     docs_dir = DOCS_DIR
     isp_file = args.isp
     if isp_file is None:
-        isp_file = find_matching_file(docs_dir, "*[iI][sS][pP]*.xlsx")
+        isp_file = find_noc_file(docs_dir)
         if not isp_file:
             print("Error: Could not locate NOC ISP event log file in Docs folder.", file=sys.stderr)
             return 1
 
     fw_file = args.firewall
     if fw_file is None:
-        fw_file = find_matching_file(docs_dir, "*[fF]irewall*.xlsx")
+        fw_file = find_firewall_file(docs_dir)
         if not fw_file:
             print("Error: Could not locate Firewall event log file in Docs folder.", file=sys.stderr)
             return 1
@@ -72,7 +77,7 @@ def main(argv: list[str] | None = None) -> int:
 
     ref_file = args.inventory
     if ref_file is None:
-        ref_file = find_matching_file(docs_dir, "*[uU]ptime*.xlsx")
+        ref_file = find_inventory_file(docs_dir)
 
     try:
         process_report(

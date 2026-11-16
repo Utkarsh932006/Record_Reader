@@ -124,6 +124,38 @@ def parse_fw_host(host: str) -> dict[str, str]:
     }
 
 
+def find_noc_file(docs_dir: Path) -> Path | None:
+    """Finds the NOC ISP event log, excluding mapping and generated files."""
+    for p in docs_dir.glob("*.xlsx"):
+        name = p.name.lower()
+        if "isp" in name and not any(x in name for x in ["mapping", "master", "generated", "template", "lock"]):
+            return p
+    return None
+
+
+def find_firewall_file(docs_dir: Path) -> Path | None:
+    """Finds the Firewall event log, excluding generated files."""
+    for p in docs_dir.glob("*.xlsx"):
+        name = p.name.lower()
+        if "firewall" in name and not any(x in name for x in ["generated", "template", "lock"]):
+            return p
+    return None
+
+
+def find_inventory_file(docs_dir: Path) -> Path | None:
+    """Finds reference uptime report or master mapping containing circuit inventory."""
+    # First look for a reference uptime report with an Inventory sheet
+    for p in docs_dir.glob("*.xlsx"):
+        name = p.name.lower()
+        if "uptime" in name and not any(x in name for x in ["generated", "template", "lock"]):
+            return p
+    # Fallback to master mapping
+    master_map = docs_dir / "Site_ISP_Master_Mapping.xlsx"
+    if master_map.exists():
+        return master_map
+    return None
+
+
 def find_matching_file(docs_dir: Path, pattern: str) -> Path | None:
     matches = sorted(glob(str(docs_dir / pattern)))
     return Path(matches[0]) if matches else None
