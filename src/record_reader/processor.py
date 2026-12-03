@@ -12,7 +12,8 @@ computes circuit-level SLA & Uptime %, and generates the formatted Excel report.
 from __future__ import annotations
 
 import re
-from calendar import monthrange
+from calendar import month_abbr, month_name, monthrange
+from collections import Counter
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from record_reader.builder import (
     add_location_summary_formulas,
     create_uptime_report_workbook,
 )
+from record_reader.circuit_mapping import CIRCUITS
 
 # Known city / site name normalization to align NOC and Firewall hostnames
 CITY_ALIASES: dict[str, str] = {
@@ -42,6 +44,16 @@ CITY_ALIASES: dict[str, str] = {
     "PUNECDC": "PUNE_CDC",
     "CHANDIGARH": "ZIRAKPUR_CHANDIGHAR",
     "ZIRAKPUR": "ZIRAKPUR_CHANDIGHAR",
+}
+MONTH_TO_NUMBER = {
+    name.casefold(): month
+    for month in range(1, 13)
+    for name in (month_name[month], month_abbr[month])
+}
+MONTH_TO_MINUTES = {
+    name.casefold(): monthrange(2023, month)[1] * 24 * 60
+    for month in range(1, 13)
+    for name in (month_name[month], month_abbr[month])
 }
 
 
@@ -152,57 +164,53 @@ def find_report_template(docs_dir: Path) -> Path | None:
     return None
 
 
-def _normalize_ckt_id(value: Any) -> str:
-    if value is None or pd.isna(value):
-        return ""
-    if isinstance(value, (int, float)) and float(value).is_integer():
-        return str(int(value))
-    return str(value).strip()
+def _report_month_minutes(isp_file: Path, event_times: pd.Series) -> tuple[str, int]:
+    """Get report month from the ISP filename and calculate its minutes."""
+    match = re.fullmatch(
+        r"Haier ISP ([A-Za-z]+)(?:[- ](\d{2,4}))?",
+        isp_file.stem,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        raise ValueError(
+            f"ISP filename must follow 'Haier ISP month_name.xlsx'; got {isp_file.name!r}."
+        )
+
+    month_text, year_text = match.groups()
+    month = MONTH_TO_NUMBER.get(month_text.casefold())
+    if month is None:
+        raise ValueError(f"Unrecognized month {month_text!r} in ISP filename {isp_file.name!r}.")
+
+    valid_times = event_times.dropna()
+    if valid_times.empty:
+        raise ValueError(f"No valid event timestamps were found in {isp_file}.")
+
+    if year_text:
+        year = int(year_text)
+        if len(year_text) == 2:
+            year += 2000 if year < 70 else 1900
+    else:
+        matching_month_years = valid_times[valid_times.dt.month == month].dt.year.tolist()
+        year_counts = Counter(matching_month_years or valid_times.dt.year.tolist())
+        year = year_counts.most_common(1)[0][0]
+
+    month_minutes = MONTH_TO_MINUTES[month_text.casefold()]
+    if month == 2 and monthrange(year, month)[1] == 29:
+        month_minutes += 24 * 60
+    return month_name[month], month_minutes
 
 
-def _load_circuit_registry(template_file: Path | None, df_isp: pd.DataFrame) -> list[dict[str, Any]]:
-    registry: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
-
-    if template_file is not None:
-        reference = openpyxl.load_workbook(template_file, read_only=True, data_only=True)
-        ws = reference[DETAIL_SHEET]
-        for row in ws.iter_rows(
-            min_row=2, min_col=1, max_col=12, values_only=True
-        ):
-            location, isp_name, si_number = row[0], row[1], row[11]
-            circuit_id = _normalize_ckt_id(si_number)
-            if not location or not isp_name or not circuit_id:
-                continue
-            key = (str(location).strip(), str(isp_name).strip(), circuit_id)
-            if key not in seen:
-                registry.append({
-                    "location": key[0],
-                    "isp_name": key[1],
-                    "circuit_id": circuit_id,
-                    "si_number": int(circuit_id) if circuit_id.isdigit() else circuit_id,
-                })
-                seen.add(key)
-        reference.close()
-
-    if not registry:
-        for _, event in df_isp.iterrows():
-            parsed = parse_isp_host(event["Host"])
-            circuit_id = parsed["ckt_id"]
-            if not circuit_id:
-                continue
-            location = f'{parsed["site_type"]}-{parsed["city"]}'
-            isp_name = parsed["isp"].strip().title()
-            key = (location, isp_name, circuit_id)
-            if key not in seen:
-                registry.append({
-                    "location": location,
-                    "isp_name": isp_name,
-                    "circuit_id": circuit_id,
-                    "si_number": int(circuit_id),
-                })
-                seen.add(key)
-    return registry
+def load_circuit_registry() -> list[dict[str, Any]]:
+    """Load the embedded location, ISP, and circuit-ID registry."""
+    return [
+        {
+            "location": location,
+            "isp_name": isp_name,
+            "circuit_id": circuit_id,
+            "si_number": circuit_id,
+        }
+        for location, isp_name, circuit_id in CIRCUITS
+    ]
 
 
 def _format_duration(seconds: int) -> str:
@@ -212,8 +220,8 @@ def _format_duration(seconds: int) -> str:
 
 
 def _circuit_outage_summary(
-    events: pd.DataFrame,
-    firewall_events: pd.DataFrame,
+        events: pd.DataFrame,
+        firewall_events: pd.DataFrame,
 ) -> tuple[int, str | None, str | None]:
     total_seconds = 0
     attributions: set[str] = set()
@@ -230,12 +238,12 @@ def _circuit_outage_summary(
 
         same_city = firewall_events[firewall_events["Norm_City"] == event["Norm_City"]]
         overlaps_firewall = (
-            (same_city["Time"] <= end) & (same_city["Recovery time"] >= start)
+                (same_city["Time"] <= end) & (same_city["Recovery time"] >= start)
         ).any()
         overnight = (
-            not pd.isna(start)
-            and (start.hour >= 18 or start.hour < 9)
-            and duration > 3600
+                not pd.isna(start)
+                and (start.hour >= 18 or start.hour < 9)
+                and duration > 3600
         )
         attributions.add("Customer" if overlaps_firewall or overnight else "Bharti")
 
@@ -261,10 +269,10 @@ def _circuit_outage_summary(
 
 
 def process_report(
-    isp_file: Path,
-    firewall_file: Path,
-    output_file: Path,
-    template_file: Path | None = None,
+        isp_file: Path,
+        firewall_file: Path,
+        output_file: Path,
+        template_file: Path | None = None,
 ) -> Path:
     """Executes the full correlation pipeline and generates the report."""
     print(f"Loading ISP NOC event log from: {isp_file.name}")
@@ -287,18 +295,14 @@ def process_report(
     fw_parsed = df_fw["Host"].apply(parse_fw_host).tolist()
     df_fw["Norm_City"] = [p["norm_city"] for p in fw_parsed]
 
-    valid_times = df_isp["Time"].dropna()
-    if valid_times.empty:
-        raise ValueError(f"No valid event timestamps were found in {isp_file}.")
-    sample_dt = valid_times.min()
-    days_in_month = monthrange(sample_dt.year, sample_dt.month)[1]
-    month_hours = days_in_month * 24
+    report_month, month_minutes = _report_month_minutes(isp_file, df_isp["Time"])
+    days_in_month = month_minutes // (24 * 60)
     print(
-        f"Report Period: {sample_dt.strftime('%B %Y')} "
-        f"({days_in_month} days = {month_hours} hours)"
+        f"Report Period: {report_month} "
+        f"({days_in_month} days = {month_minutes:,} minutes)"
     )
 
-    registry = _load_circuit_registry(template_file, df_isp)
+    registry = load_circuit_registry()
     if not registry:
         raise ValueError("No reportable circuits were found in the template or ISP event log.")
     print(f"Circuits tracked in report: {len(registry)}")
@@ -312,7 +316,7 @@ def process_report(
         total_seconds, attributed_to, comments = _circuit_outage_summary(
             circuit_events, df_fw
         )
-        duration_hours = round(total_seconds / 3600, 2)
+        duration_hours = total_seconds / 3600
         add_circuit_row(
             ws_detail,
             row_number,
@@ -321,7 +325,7 @@ def process_report(
             si_number=circuit["si_number"],
             duration_text=_format_duration(total_seconds),
             duration_hours=duration_hours,
-            month_hours=month_hours,
+            month_minutes=month_minutes,
             attributed_to=attributed_to,
             comments=comments,
         )

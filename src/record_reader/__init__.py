@@ -48,7 +48,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--template",
         type=Path,
         default=None,
-        help="Path to the new-format report workbook used as the design and circuit reference.",
+        help="Path to the new-format report workbook used as the design template.",
     )
     return parser.parse_args(argv)
 

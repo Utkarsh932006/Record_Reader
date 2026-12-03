@@ -69,8 +69,8 @@ def _create_empty_workbook() -> openpyxl.Workbook:
     border = Border(left=thin, right=thin, top=thin, bottom=thin)
 
     for title, headers, widths in (
-        (DETAIL_SHEET, DETAIL_HEADERS, DETAIL_WIDTHS),
-        (SUMMARY_SHEET, SUMMARY_HEADERS, SUMMARY_WIDTHS),
+            (DETAIL_SHEET, DETAIL_HEADERS, DETAIL_WIDTHS),
+            (SUMMARY_SHEET, SUMMARY_HEADERS, SUMMARY_WIDTHS),
     ):
         ws = wb.create_sheet(title)
         for col, (header, width) in enumerate(zip(headers, widths), start=1):
@@ -126,17 +126,17 @@ def _copy_row_style(ws: Worksheet, source_row: int, target_row: int) -> None:
 
 
 def add_circuit_row(
-    ws: Worksheet,
-    row: int,
-    *,
-    location: str,
-    isp_name: str,
-    si_number: int | str,
-    duration_text: str,
-    duration_hours: float,
-    month_hours: int,
-    attributed_to: str | None,
-    comments: str | None,
+        ws: Worksheet,
+        row: int,
+        *,
+        location: str,
+        isp_name: str,
+        si_number: int | str,
+        duration_text: str,
+        duration_hours: float,
+        month_minutes: int,
+        attributed_to: str | None,
+        comments: str | None,
 ) -> None:
     """Add a location/ISP record and its Excel-calculated SLA and uptime."""
     _copy_row_style(ws, 2, row)
@@ -145,16 +145,17 @@ def add_circuit_row(
     ws.cell(row, 8, duration_text)
     ws.cell(row, 10, f'=IF(M{row}>=0.997,"Met","Breached")')
     ws.cell(row, 12, si_number)
-    ws.cell(row, 13, f"=({month_hours}-N{row})/{month_hours}")
+    ws.cell(row, 12).number_format = "@"
+    ws.cell(row, 13, f"=({month_minutes}-(N{row}*60))/{month_minutes}")
     ws.cell(row, 14, duration_hours)
     ws.cell(row, 15, attributed_to)
     ws.cell(row, 16, comments)
 
 
 def add_location_summary_formulas(
-    ws: Worksheet,
-    row_count: int,
-    detail_row_count: int,
+        ws: Worksheet,
+        row_count: int,
+        detail_row_count: int,
 ) -> None:
     """Add Excel-compatible unique-location and worst-circuit summary formulas."""
     if row_count == 0 or detail_row_count == 0:
@@ -189,3 +190,4 @@ def add_location_summary_formulas(
                 summary_col,
                 f'=IFERROR(IF({value}="","",{value}),"")',
             )
+        ws.cell(row, 11).number_format = "@"
