@@ -11,8 +11,8 @@ The generated workbook follows the two-sheet `Haier_Uptime & Utilization Nov-26.
 1. **`Uptime & Sr details`**: One row per location/ISP circuit, with circuit IDs stored as text, outage attribution,
    duration, and Excel formulas for uptime and SLA status. The reporting month comes from the
    `Haier ISP <month_name>.xlsx` filename, and uptime uses that month's total minutes (including leap-year February).
-2. **`Location SLA Summary`**: One row per location, with Excel formulas selecting the circuit with the greatest outage
-   duration.
+2. **`Location SLA Summary`**: One row per location, with Excel formulas selecting the ISP circuit with the least
+   outage duration (the best uptime). A location is considered functional when either of its links is available.
 
 The summary formulas use standard Excel functions. Excel calculates and displays formula results when the workbook is
 opened.

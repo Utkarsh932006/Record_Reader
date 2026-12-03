@@ -63,7 +63,7 @@ class TestHaierReport(unittest.TestCase):
             self.assertEqual(wb["Uptime & Sr details"]["L2"].number_format, "@")
             self.assertEqual(wb["Location SLA Summary"]["K2"].number_format, "@")
             self.assertIn("COUNTIF", wb["Location SLA Summary"]["A2"].value)
-            self.assertIn("MAXIFS", wb["Location SLA Summary"]["B2"].value)
+            self.assertIn("MINIFS", wb["Location SLA Summary"]["B2"].value)
             self.assertNotIn("DUMMYFUNCTION", wb["Location SLA Summary"]["B2"].value)
             self.assertTrue(wb.calculation.fullCalcOnLoad)
             template = openpyxl.load_workbook(template_file)

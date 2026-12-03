@@ -12,3 +12,4 @@ Docs/
 
 # Virtual environments
 .venv
+.idea

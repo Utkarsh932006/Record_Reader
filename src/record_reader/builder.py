@@ -157,7 +157,11 @@ def add_location_summary_formulas(
         row_count: int,
         detail_row_count: int,
 ) -> None:
-    """Add Excel-compatible unique-location and worst-circuit summary formulas."""
+    """Add formulas selecting each location's circuit with the best uptime.
+
+    A location remains functional while either ISP link is available, so the
+    summary uses the circuit with the *smallest* outage duration.
+    """
     if row_count == 0 or detail_row_count == 0:
         return
 
@@ -181,7 +185,7 @@ def add_location_summary_formulas(
             )
             match_row = (
                 f"MATCH(1,INDEX(({detail_locations}=$A{row})*"
-                f"({detail_durations}=MAXIFS({detail_durations},"
+                f"({detail_durations}=MINIFS({detail_durations},"
                 f"{detail_locations},$A{row})),0),0)"
             )
             value = f"INDEX({detail_values},{match_row})"
