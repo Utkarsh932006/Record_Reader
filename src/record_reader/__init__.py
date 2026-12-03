@@ -12,8 +12,8 @@ from pathlib import Path
 
 from record_reader.processor import (
     find_firewall_file,
-    find_inventory_file,
     find_noc_file,
+    find_report_template,
     process_report,
 )
 
@@ -45,10 +45,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Path for generated output report (defaults to Docs/Haier_Uptime_Report_Generated.xlsx).",
     )
     parser.add_argument(
-        "--inventory",
+        "--template",
         type=Path,
         default=None,
-        help="Path to reference report or master inventory containing circuit details.",
+        help="Path to the new-format report workbook used as the design and circuit reference.",
     )
     return parser.parse_args(argv)
 
@@ -75,16 +75,16 @@ def main(argv: list[str] | None = None) -> int:
     if out_file is None:
         out_file = docs_dir / "Haier_Uptime_Report_Generated.xlsx"
 
-    ref_file = args.inventory
-    if ref_file is None:
-        ref_file = find_inventory_file(docs_dir)
+    template_file = args.template
+    if template_file is None:
+        template_file = find_report_template(docs_dir)
 
     try:
         process_report(
             isp_file=isp_file,
             firewall_file=fw_file,
             output_file=out_file,
-            reference_file=ref_file,
+            template_file=template_file,
         )
         return 0
     except Exception as exc:
