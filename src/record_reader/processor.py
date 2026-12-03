@@ -11,11 +11,9 @@ computes circuit-level SLA & Uptime %, and generates the formatted Excel report.
 
 from __future__ import annotations
 
-import argparse
 import re
 from calendar import monthrange
-from datetime import datetime, timedelta
-from glob import glob
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,13 +21,11 @@ import openpyxl
 import pandas as pd
 
 from record_reader.builder import (
-    add_circuit_summary_row,
-    add_inventory_row,
-    add_power_issue_entry,
-    add_sr_incident_row,
+    DETAIL_SHEET,
+    SUMMARY_SHEET,
+    add_circuit_row,
+    add_location_summary_formulas,
     create_uptime_report_workbook,
-    finalize_power_issue_sheet,
-    finalize_uptime_sheet,
 )
 
 # Known city / site name normalization to align NOC and Firewall hostnames
@@ -142,64 +138,139 @@ def find_firewall_file(docs_dir: Path) -> Path | None:
     return None
 
 
-def find_inventory_file(docs_dir: Path) -> Path | None:
-    """Finds reference uptime report or master mapping containing circuit inventory."""
-    # First look for a reference uptime report with an Inventory sheet
-    for p in docs_dir.glob("*.xlsx"):
-        name = p.name.lower()
-        if "uptime" in name and not any(x in name for x in ["generated", "template", "lock"]):
-            return p
-    # Fallback to master mapping
-    master_map = docs_dir / "Site_ISP_Master_Mapping.xlsx"
-    if master_map.exists():
-        return master_map
+def find_report_template(docs_dir: Path) -> Path | None:
+    """Finds a workbook containing the new two-sheet report design."""
+    for path in sorted(docs_dir.glob("*.xlsx")):
+        try:
+            workbook = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        except (OSError, ValueError):
+            continue
+        if {DETAIL_SHEET, SUMMARY_SHEET}.issubset(workbook.sheetnames):
+            workbook.close()
+            return path
+        workbook.close()
     return None
 
 
-def find_matching_file(docs_dir: Path, pattern: str) -> Path | None:
-    matches = sorted(glob(str(docs_dir / pattern)))
-    return Path(matches[0]) if matches else None
+def _normalize_ckt_id(value: Any) -> str:
+    if value is None or pd.isna(value):
+        return ""
+    if isinstance(value, (int, float)) and float(value).is_integer():
+        return str(int(value))
+    return str(value).strip()
 
 
-def load_inventory_template(ref_path: Path) -> list[dict[str, Any]]:
-    """Loads circuit inventory from reference file or master mapping."""
-    if not ref_path.exists():
-        return []
-    wb = openpyxl.load_workbook(ref_path, data_only=True)
-    if "Inventory" not in wb.sheetnames:
-        return []
-    ws = wb["Inventory"]
-    inventory: list[dict[str, Any]] = []
-    for r in range(2, ws.max_row + 1):
-        lsi = ws.cell(r, 2).value
-        if lsi:
-            inventory.append({
-                "Customer_Name": ws.cell(r, 1).value or "HAIER APPLIANCES INDIA PRIVATE LIMITED",
-                "LSI": int(lsi) if isinstance(lsi, (int, float)) else str(lsi).strip(),
-                "BW": ws.cell(r, 3).value or "",
-                "Product": ws.cell(r, 4).value or "",
-                "Sub_product": ws.cell(r, 5).value or "",
-                "Service_Type": ws.cell(r, 6).value or "",
-                "media": ws.cell(r, 7).value or "",
-                "primary_address": ws.cell(r, 8).value or "",
-                "primary_city": ws.cell(r, 9).value or "",
-                "sec_address": ws.cell(r, 10).value,
-                "sec_city": ws.cell(r, 11).value,
-            })
-    return inventory
+def _load_circuit_registry(template_file: Path | None, df_isp: pd.DataFrame) -> list[dict[str, Any]]:
+    registry: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, str]] = set()
+
+    if template_file is not None:
+        reference = openpyxl.load_workbook(template_file, read_only=True, data_only=True)
+        ws = reference[DETAIL_SHEET]
+        for row in ws.iter_rows(
+            min_row=2, min_col=1, max_col=12, values_only=True
+        ):
+            location, isp_name, si_number = row[0], row[1], row[11]
+            circuit_id = _normalize_ckt_id(si_number)
+            if not location or not isp_name or not circuit_id:
+                continue
+            key = (str(location).strip(), str(isp_name).strip(), circuit_id)
+            if key not in seen:
+                registry.append({
+                    "location": key[0],
+                    "isp_name": key[1],
+                    "circuit_id": circuit_id,
+                    "si_number": int(circuit_id) if circuit_id.isdigit() else circuit_id,
+                })
+                seen.add(key)
+        reference.close()
+
+    if not registry:
+        for _, event in df_isp.iterrows():
+            parsed = parse_isp_host(event["Host"])
+            circuit_id = parsed["ckt_id"]
+            if not circuit_id:
+                continue
+            location = f'{parsed["site_type"]}-{parsed["city"]}'
+            isp_name = parsed["isp"].strip().title()
+            key = (location, isp_name, circuit_id)
+            if key not in seen:
+                registry.append({
+                    "location": location,
+                    "isp_name": isp_name,
+                    "circuit_id": circuit_id,
+                    "si_number": int(circuit_id),
+                })
+                seen.add(key)
+    return registry
+
+
+def _format_duration(seconds: int) -> str:
+    hours, remainder = divmod(max(seconds, 0), 3600)
+    minutes = remainder // 60
+    return f"{hours}h {minutes:02d}m"
+
+
+def _circuit_outage_summary(
+    events: pd.DataFrame,
+    firewall_events: pd.DataFrame,
+) -> tuple[int, str | None, str | None]:
+    total_seconds = 0
+    attributions: set[str] = set()
+    has_ongoing_outage = False
+
+    for _, event in events.iterrows():
+        duration = int(event["Duration_sec"])
+        total_seconds += duration
+        start = event["Time"]
+        end = event["Recovery time"]
+        if pd.isna(end):
+            end = start + timedelta(seconds=duration)
+            has_ongoing_outage = True
+
+        same_city = firewall_events[firewall_events["Norm_City"] == event["Norm_City"]]
+        overlaps_firewall = (
+            (same_city["Time"] <= end) & (same_city["Recovery time"] >= start)
+        ).any()
+        overnight = (
+            not pd.isna(start)
+            and (start.hour >= 18 or start.hour < 9)
+            and duration > 3600
+        )
+        attributions.add("Customer" if overlaps_firewall or overnight else "Bharti")
+
+    if not len(events):
+        return 0, None, None
+
+    labels = [name for name in ("Bharti", "Customer") if name in attributions]
+    attribution = ", ".join(labels) or None
+    comments: list[str] = []
+    if "Bharti" in attributions:
+        comments.append("FTTH fiber cut")
+    if "Customer" in attributions:
+        comments.append("Power issue resolved at customer end")
+    outage_count = len(events)
+    outage_label = "outage" if outage_count == 1 else "outages"
+    if has_ongoing_outage:
+        ongoing_label = "ongoing outage" if outage_count == 1 else "ongoing outages"
+        outage_text = f"Unavailable by ICMP ping ({outage_count} {ongoing_label})"
+    else:
+        outage_text = f"Unavailable by ICMP ping ({outage_count} {outage_label})"
+    comments.append(outage_text)
+    return total_seconds, attribution, "; ".join(comments)
 
 
 def process_report(
     isp_file: Path,
     firewall_file: Path,
     output_file: Path,
-    reference_file: Path | None = None,
+    template_file: Path | None = None,
 ) -> Path:
     """Executes the full correlation pipeline and generates the report."""
     print(f"Loading ISP NOC event log from: {isp_file.name}")
     df_isp = pd.read_excel(isp_file)
-    df_isp["Time"] = pd.to_datetime(df_isp["Time"])
-    df_isp["Recovery time"] = pd.to_datetime(df_isp["Recovery time"])
+    df_isp["Time"] = pd.to_datetime(df_isp["Time"], errors="coerce")
+    df_isp["Recovery time"] = pd.to_datetime(df_isp["Recovery time"], errors="coerce")
     df_isp["Duration_sec"] = df_isp["Duration"].apply(parse_duration_to_seconds)
 
     isp_parsed = df_isp["Host"].apply(parse_isp_host).tolist()
@@ -209,188 +280,55 @@ def process_report(
 
     print(f"Loading Firewall event log from: {firewall_file.name}")
     df_fw = pd.read_excel(firewall_file)
-    df_fw["Time"] = pd.to_datetime(df_fw["Time"])
-    df_fw["Recovery time"] = pd.to_datetime(df_fw["Recovery time"])
+    df_fw["Time"] = pd.to_datetime(df_fw["Time"], errors="coerce")
+    df_fw["Recovery time"] = pd.to_datetime(df_fw["Recovery time"], errors="coerce")
     df_fw["Duration_sec"] = df_fw["Duration"].apply(parse_duration_to_seconds)
 
     fw_parsed = df_fw["Host"].apply(parse_fw_host).tolist()
     df_fw["Norm_City"] = [p["norm_city"] for p in fw_parsed]
 
-    # Determine report month bounds (e.g. October 2026 -> 31 days)
-    sample_dt = df_isp["Time"].dropna().iloc[0]
+    valid_times = df_isp["Time"].dropna()
+    if valid_times.empty:
+        raise ValueError(f"No valid event timestamps were found in {isp_file}.")
+    sample_dt = valid_times.min()
     days_in_month = monthrange(sample_dt.year, sample_dt.month)[1]
-    total_month_seconds = days_in_month * 86400
-    print(f"Report Period: {sample_dt.strftime('%B %Y')} ({days_in_month} days = {total_month_seconds:,} seconds)")
-
-    # Load master inventory
-    inventory = []
-    if reference_file and reference_file.exists():
-        inventory = load_inventory_template(reference_file)
-    if not inventory:
-        # Fallback to unique CKT IDs in ISP events
-        unique_ckts = sorted(set(filter(None, df_isp["CKT_ID"])))
-        inventory = [{
-            "Customer_Name": "HAIER APPLIANCES INDIA PRIVATE LIMITED",
-            "LSI": int(c) if c.isdigit() else c,
-            "BW": "10 Mbps",
-            "Product": "Internet",
-            "Sub_product": "Enterprise ILL",
-            "Service_Type": "Fully Managed",
-            "media": "FTTH",
-            "primary_address": "",
-            "primary_city": "",
-            "sec_address": None,
-            "sec_city": None,
-        } for c in unique_ckts]
-
-    print(f"Master circuits tracked in report: {len(inventory)}")
-
-    # Initialize workbook
-    wb = create_uptime_report_workbook()
-    ws_uptime = wb["Uptime & Sr details"]
-    ws_power = wb["Power Issue"]
-    ws_inv = wb["Inventory"]
-
-    # Filter for Airtel events (primary SLA focus for Haier Airtel Uptime Report)
-    df_isp_airtel = df_isp[df_isp["Host"].str.contains("Airtel", case=False, na=False)].copy()
-
-    # Correlation & ticket generation
-    power_issues_by_lsi: dict[str, dict[str, Any]] = {}
-    sr_counter = 41350000
-
-    for item in inventory:
-        lsi_str = str(item["LSI"]).strip()
-        cust_name = item["Customer_Name"]
-
-        # Find ISP outages matching this circuit
-        circuit_events = df_isp_airtel[df_isp_airtel["CKT_ID"] == lsi_str].sort_values("Time")
-
-        bharti_total_seconds = 0
-        incident_rows_data: list[dict[str, Any]] = []
-
-        for _, ev in circuit_events.iterrows():
-            t_start = ev["Time"]
-            t_end = ev["Recovery time"]
-            norm_city = ev["Norm_City"]
-            ev_sec = ev["Duration_sec"]
-
-            # Check overlap with Firewall events at the same normalized city
-            overlapping_fw = df_fw[
-                (df_fw["Norm_City"] == norm_city)
-                & (df_fw["Time"] <= t_end)
-                & (df_fw["Recovery time"] >= t_start)
-            ]
-
-            # Also check if event is overnight shutdown (e.g. branch powered off after 18:30)
-            is_overnight = (t_start.hour >= 18 or t_start.hour < 9) and ev_sec > 3600
-
-            sr_counter += 1
-            sr_num = sr_counter
-
-            if not overlapping_fw.empty or is_overnight:
-                # Customer Power Issue
-                attr_to = "Customer"
-                comment = "Power issue resolved at customer end"
-                sr_dur = timedelta(0)
-
-                # Record power issue statistics
-                loc_name = item["primary_city"] or ev["Norm_City"]
-                if lsi_str not in power_issues_by_lsi:
-                    power_issues_by_lsi[lsi_str] = {
-                        "LSI": item["LSI"],
-                        "Location": loc_name,
-                        "Count": 0,
-                        "Reason": "Customer end Power Issue",
-                    }
-                power_issues_by_lsi[lsi_str]["Count"] += 1
-            else:
-                # ISP link failure / fiber cut
-                attr_to = "Bharti"
-                comment = "FTTH fiber cut"
-                sr_dur = timedelta(seconds=ev_sec)
-                bharti_total_seconds += ev_sec
-
-            incident_rows_data.append({
-                "customer_name": cust_name,
-                "sr_number": sr_num,
-                "sr_creation": t_start,
-                "resolved_time": t_end,
-                "sr_status": "Closed",
-                "duration": sr_dur,
-                "case_type": "Proactive",
-                "sla_status": "Within SLA" if ev_sec < 14400 else None,
-                "attribution": "Attributable",
-                "si_number": item["LSI"],
-                "attributed_to": attr_to,
-                "comments": comment,
-            })
-
-        # Calculate Uptime %
-        uptime_ratio = max(0.0, (total_month_seconds - bharti_total_seconds) / total_month_seconds)
-        bharti_duration_delta = timedelta(seconds=bharti_total_seconds)
-
-        # 1. Add circuit master summary row
-        add_circuit_summary_row(
-            ws_uptime,
-            customer_name=cust_name,
-            si_number=item["LSI"],
-            uptime_ratio=uptime_ratio,
-            bharti_duration=bharti_duration_delta,
-        )
-
-        # 2. Add incident rows directly beneath circuit summary row
-        for inc in incident_rows_data:
-            add_sr_incident_row(
-                ws_uptime,
-                customer_name=inc["customer_name"],
-                sr_number=inc["sr_number"],
-                sr_creation=inc["sr_creation"],
-                resolved_time=inc["resolved_time"],
-                sr_status=inc["sr_status"],
-                duration=inc["duration"],
-                case_type=inc["case_type"],
-                sla_status=inc["sla_status"],
-                attribution=inc["attribution"],
-                si_number=inc["si_number"],
-                attributed_to=inc["attributed_to"],
-                comments=inc["comments"],
-            )
-
-        # 3. Add to Inventory sheet
-        add_inventory_row(
-            ws_inv,
-            customer_name=cust_name,
-            lsi=item["LSI"],
-            bw=item["BW"],
-            product=item["Product"],
-            sub_product=item["Sub_product"],
-            service_type=item["Service_Type"],
-            media=item["media"],
-            primary_address=item["primary_address"],
-            primary_city=item["primary_city"],
-            sec_address=item["sec_address"],
-            sec_city=item["sec_city"],
-        )
-
-    finalize_uptime_sheet(ws_uptime)
-
-    # 4. Populate Power Issue sheet
-    sorted_power_issues = sorted(
-        power_issues_by_lsi.values(),
-        key=lambda x: x["Count"],
-        reverse=True,
+    month_hours = days_in_month * 24
+    print(
+        f"Report Period: {sample_dt.strftime('%B %Y')} "
+        f"({days_in_month} days = {month_hours} hours)"
     )
-    for p_issue in sorted_power_issues:
-        add_power_issue_entry(
-            ws_power,
-            lsi=p_issue["LSI"],
-            location=p_issue["Location"],
-            sr_count=p_issue["Count"],
-            outage_reason=p_issue["Reason"],
-        )
-    finalize_power_issue_sheet(ws_power)
 
-    # Save final report
+    registry = _load_circuit_registry(template_file, df_isp)
+    if not registry:
+        raise ValueError("No reportable circuits were found in the template or ISP event log.")
+    print(f"Circuits tracked in report: {len(registry)}")
+
+    wb = create_uptime_report_workbook(template_file)
+    ws_detail = wb[DETAIL_SHEET]
+    ws_summary = wb[SUMMARY_SHEET]
+
+    for row_number, circuit in enumerate(registry, start=2):
+        circuit_events = df_isp[df_isp["CKT_ID"] == circuit["circuit_id"]]
+        total_seconds, attributed_to, comments = _circuit_outage_summary(
+            circuit_events, df_fw
+        )
+        duration_hours = round(total_seconds / 3600, 2)
+        add_circuit_row(
+            ws_detail,
+            row_number,
+            location=circuit["location"],
+            isp_name=circuit["isp_name"],
+            si_number=circuit["si_number"],
+            duration_text=_format_duration(total_seconds),
+            duration_hours=duration_hours,
+            month_hours=month_hours,
+            attributed_to=attributed_to,
+            comments=comments,
+        )
+
+    distinct_locations = len({circuit["location"] for circuit in registry})
+    add_location_summary_formulas(ws_summary, distinct_locations, len(registry))
+
     output_file.parent.mkdir(parents=True, exist_ok=True)
     wb.save(output_file)
     print(f"Successfully generated Uptime Report at: {output_file}")
